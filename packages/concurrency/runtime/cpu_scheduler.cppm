@@ -3,6 +3,7 @@ module;
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <chrono>
 #include <exception>
 #include <latch>
 #include <memory>
@@ -24,6 +25,7 @@ module;
 
 export module cpu_scheduler;
 import backoff;
+import hints;
 import concurrentdeque;
 import mpmc_queue;
 import thread_parker;
@@ -125,11 +127,10 @@ namespace nova {
     class alignas(std::max(cache_line_size, StorageAlignment)) task_slot final : public schedulable_work {
         using pool_type = task_pool<StorageSize, StorageAlignment>;
 
-        using run_function = void(*)(task_slot&) noexcept;
         using destroy_function = void(*)(task_slot&) noexcept;
         using exception_handler = void(*)(std::exception_ptr) noexcept;
     public:
-        task_slot() noexcept : schedulable_work(std::addressof(task_slot::dispatch_slot)) {}
+        task_slot() noexcept : schedulable_work(std::addressof(task_slot::invalid_dispatch)) {}
         task_slot(const task_slot&) = delete;
         task_slot& operator=(const task_slot&) = delete;
         task_slot(task_slot&&) = delete;
@@ -151,8 +152,7 @@ namespace nova {
 
             std::construct_at(raw_payload<Model>(), std::forward<Args>(args)...);
             m_destroy = &destroy_payload<Model>;
-            m_run = &run<Result, Model>;
-
+            set_dispatch(&dispatch_model<Result, Model>);
             m_references.store(2, std::memory_order::relaxed);
             m_state.store(completion_state::queued, std::memory_order::relaxed);
         }
@@ -165,16 +165,11 @@ namespace nova {
 
             std::construct_at(raw_payload<Model>(), std::forward<Args>(args)...);
             m_destroy = &destroy_payload<Model>;
-            m_run = &run_detached<Model>;
+            set_dispatch(&dispatch_detached<Model>);
             m_exception_handler = handler;
 
             m_references.store(1, std::memory_order::relaxed);
             m_state.store(completion_state::queued, std::memory_order::relaxed);
-        }
-
-        void execute() noexcept {
-            DEBUG_ASSERT(m_run != nullptr);
-            m_run(*this);
         }
 
         [[nodiscard]] bool ready() const noexcept {
@@ -276,7 +271,6 @@ namespace nova {
             m_exception = {};
             m_waiter.store(nullptr, std::memory_order::relaxed);
             m_exception_handler = nullptr;
-            m_run = nullptr;
             m_references.store(1, std::memory_order::relaxed);
             m_state.store(completion_state::empty, std::memory_order::relaxed);
         }
@@ -354,17 +348,27 @@ namespace nova {
             slot.m_destroy = nullptr;
         }
 
-        static void dispatch_slot(schedulable_work& work) noexcept {
+        static void invalid_dispatch(schedulable_work&) noexcept {
+            std::terminate();
+        }
+
+        template<class Result, class Model>
+        static void dispatch_model(schedulable_work& work) noexcept {
             auto& slot = static_cast<task_slot&>(work);
-            slot.execute();
+            run<Result, Model>(slot);
             slot.release_reference();
         }
 
-        alignas(StorageAlignment)
-        std::array<std::byte, StorageSize> m_storage{};
+        template<class Model>
+        static void dispatch_detached(schedulable_work& work) noexcept {
+            auto& slot = static_cast<task_slot&>(work);
+            run_detached<Model>(slot);
+            slot.release_reference();
+        }
 
         std::atomic_uint32_t m_references{0};
         std::atomic<completion_state> m_state{completion_state::empty};
+        bool m_retains_pool = false;
         std::atomic_uint32_t m_next_free{0};
 
         std::atomic<schedulable_work*> m_waiter{nullptr};
@@ -374,11 +378,12 @@ namespace nova {
         pool_type* m_pool{nullptr};
         std::uint32_t m_index;
 
-        run_function m_run{};
         destroy_function m_destroy{};
         exception_handler m_exception_handler{};
         std::exception_ptr m_exception;
 
+        alignas(StorageAlignment)
+        std::array<std::byte, StorageSize> m_storage;
     };
 
     template<std::size_t StorageSize, std::size_t StorageAlignment>
@@ -412,6 +417,7 @@ namespace nova {
             DEBUG_ASSERT(m_references.load(std::memory_order::relaxed) == 0);
         }
 
+        template<bool RetainPool = true>
         [[nodiscard]] slot_type* try_acquire() noexcept {
             auto head = m_head.load(std::memory_order::acquire);
 
@@ -425,9 +431,17 @@ namespace nova {
                 auto& slot = m_slots[index];
                 const auto next = slot.m_next_free.load(std::memory_order::relaxed);
 
-                if(m_head.compare_exchange_weak(head, pack(next, unpack_tag(head) + 1), std::memory_order::acquire, std::memory_order::acquire)) {
-                    m_references.fetch_add(1, std::memory_order::relaxed);
+                if(m_head.compare_exchange_weak(
+                        head, 
+                        pack(next, unpack_tag(head) + 1), 
+                        std::memory_order::acquire, 
+                        std::memory_order::acquire)
+                ) {
+                    if constexpr (RetainPool) {
+                        m_references.fetch_add(1, std::memory_order::relaxed);
+                    }
                     slot.reset();
+                    slot.m_retains_pool = RetainPool;
 
                     return std::addressof(slot);
                 }
@@ -446,9 +460,6 @@ namespace nova {
             }
         };
 
-        [[nodiscard]] std::uint64_t live() const noexcept {
-            return m_references.load(std::memory_order::acquire) - 1;
-        }
     private:
         friend slot_type;
 
@@ -460,13 +471,21 @@ namespace nova {
         }
 
         void recycle(slot_type& slot) noexcept {
+            const bool retains_pool = slot.m_retains_pool;
             auto head = m_head.load(std::memory_order::relaxed);
 
             for(;;) {
                 slot.m_next_free.store(unpack_index(head), std::memory_order::relaxed);
 
-                if(m_head.compare_exchange_weak(head, pack(slot.m_index, unpack_tag(head) + 1), std::memory_order::release, std::memory_order::relaxed)) {
-                    release_reference();
+                if(m_head.compare_exchange_weak(
+                        head, 
+                        pack(slot.m_index, unpack_tag(head) + 1), 
+                        std::memory_order::release, 
+                        std::memory_order::relaxed)
+                ) {
+                    if(retains_pool) {
+                        release_reference();
+                    }
                     return;
                 }
             }
@@ -496,12 +515,16 @@ namespace nova {
 
     template<std::size_t StorageSize, std::size_t StorageAlignment>
     void task_slot<StorageSize, StorageAlignment>::release_reference() noexcept {
-        const auto prev = m_references.fetch_sub(1, std::memory_order::acq_rel);
+        if(m_references.load(std::memory_order::acquire) == 1) {
+            m_references.store(0, std::memory_order::relaxed);
+        }
+        else {
+            const auto previous = m_references.fetch_sub(1, std::memory_order::acq_rel);
 
-        DEBUG_ASSERT(prev != 0);
-
-        if(prev != 1) {
-            return;
+            DEBUG_ASSERT(previous != 0);
+            if(previous != 1) {
+                return;
+            }
         }
 
         if(m_destroy != nullptr) {
@@ -510,7 +533,6 @@ namespace nova {
         }
 
         m_exception = {};
-        m_run = nullptr;
         m_exception_handler = nullptr;
 
         m_state.store(completion_state::empty, std::memory_order::relaxed);
@@ -573,6 +595,8 @@ namespace nova {
 
         static constexpr std::uint64_t closed_bit = std::uint64_t{1} << 63;
         static constexpr std::uint64_t count_mask = closed_bit - 1;
+        static constexpr unsigned idle_spin_polls = 7;
+        static constexpr auto pending_retry_interval = std::chrono::microseconds{100};
 
         class admission_guard {
         public:
@@ -813,7 +837,7 @@ namespace nova {
             if(!admission) {
                 throw scheduler_stopped{};
             }
-            auto* const slot = acquire_slot();
+            auto* const slot = acquire_slot<true>();
 
             try {
                 slot->template prepare<result_type, model_type>(
@@ -851,7 +875,7 @@ namespace nova {
                 return std::optional<future_type>{};
             }
 
-            auto* const slot = try_acquire_slot();
+            auto* const slot = try_acquire_slot<true>();
 
             if(slot == nullptr) {
                 return std::optional<future_type>{};
@@ -886,7 +910,7 @@ namespace nova {
             if(!admission) {
                 throw scheduler_stopped{};
             }
-            auto* const slot = acquire_slot();
+            auto* const slot = acquire_slot<false>();
 
             try {
                 slot->template prepare_detached<model_type>(
@@ -916,7 +940,7 @@ namespace nova {
                 return false;
             }
 
-            auto* const slot = try_acquire_slot();
+            auto* const slot = try_acquire_slot<false>();
 
             if(slot == nullptr) {
                 return false;
@@ -1190,33 +1214,51 @@ namespace nova {
             publish(work, true, global);
         }
 
+        template<bool RetainPool = true>
         [[nodiscard]] slot_type* try_acquire_slot() noexcept {
-            if(tls_scheduler == this) {
-                if(auto* slot = tls_worker->task_slots->try_acquire()) {
+            auto* const local_worker = is_worker_thread() ? tls_worker : nullptr;
+            if(local_worker != nullptr) {
+                if(auto* slot = local_worker->task_slots->template try_acquire<RetainPool>()) {
                     return slot;
+                }
+                if(m_workers.size() == 1) {
+                    return nullptr;
                 }
             }
 
-            const auto count = static_cast<uint32_t>(m_workers.size());
-            auto index = external_rng.bounded(count);
+            const auto worker_count = static_cast<std::uint32_t>(m_workers.size());
+            auto& rng = local_worker != nullptr ? local_worker->rng : external_rng;
+            auto worker_index = rng.bounded(worker_count);
 
-            for(std::uint32_t i = 0; i != count; ++i) {
-                if(auto* slot = m_workers[index]->task_slots->try_acquire()) {
-                    return slot;
+            for(std::uint32_t probe = 0; probe != worker_count; ++probe) {
+                auto& candidate = *m_workers[worker_index];
+                if(std::addressof(candidate) != local_worker) {
+                    if(auto* slot = candidate.task_slots->template try_acquire<RetainPool>()) {
+                        return slot;
+                    }
                 }
-
-                if(++index == count) {
-                    index = 0;
+                if(++worker_index == worker_count) {
+                    worker_index = 0;
                 }
             }
             return nullptr;
         }
 
+        template<bool RetainPool = true>
         [[nodiscard]] slot_type* acquire_slot() {
-            if(auto* const slot = try_acquire_slot()) {
+            if(auto* const slot = try_acquire_slot<RetainPool>()) {
                 return slot;
             }
             return slot_type::make_overflow();
+        }
+
+        [[nodiscard]] bool try_inject(work_pointer work) noexcept {
+            if(m_global_queue.try_push(work)) {
+                return true;
+            }
+
+            hint::spin_loop();
+            return m_global_queue.try_push(work);
         }
 
         void publish(work_pointer task, const bool stealable = false, const bool global = false) noexcept {
@@ -1236,7 +1278,7 @@ namespace nova {
                 }
             }
 
-            if(!m_global_queue.try_push(task)) {
+            if(!try_inject(task)) {
                 push_overflow(task);
             }
             wake_one();
@@ -1301,11 +1343,7 @@ namespace nova {
                 return true;
             }
 
-            if(!checked_global && m_global_queue.try_pop(out)) {
-                return true;
-            }
-
-            if(pop_overflow(out)) {
+            if(!checked_global && (m_global_queue.try_pop(out) || pop_overflow(out))) {
                 return true;
             }
             return steal_batch(worker, out);
@@ -1352,7 +1390,7 @@ namespace nova {
                                     continue;
                                 }
 
-                                if(m_global_queue.try_push(work)) {
+                                if(try_inject(work)) {
                                     continue;
                                 }
 
@@ -1421,12 +1459,14 @@ namespace nova {
             m_ready.count_down();
 
             backoff bo;
+            unsigned idle_polls = 0;
 
             for(;;) {
                 work_pointer work = nullptr;
 
                 if(try_get_work(worker, work)) {
                     bo.reset();
+                    idle_polls = 0;
                     execute_work(work);
                     continue;
                 }
@@ -1435,11 +1475,11 @@ namespace nova {
                     break;
                 }
 
-                bo.snooze();
-
-                if(!bo.is_completed()) {
+                if(idle_polls < idle_spin_polls) {
+                    ++idle_polls;
+                    bo.spin();
                     continue;
-                }
+                 }
 
                 const auto block = worker.index / 64U;
                 const auto bit = std::uint64_t{1} << (worker.index % 64U);
@@ -1450,6 +1490,7 @@ namespace nova {
                 if(try_get_work(worker, work)) {
                     m_idle_blocks[block].fetch_and(~bit, std::memory_order::seq_cst);
                     bo.reset();
+                    idle_polls = 0;
 
                     execute_work(work);
                     continue;
@@ -1460,10 +1501,16 @@ namespace nova {
                     break;
                 }
 
-                worker.parker.park();
+                if(pending() != 0) {
+                    static_cast<void>(worker.parker.park_for(pending_retry_interval));
+                }
+                else {
+                    worker.parker.park();
+                }
 
                 m_idle_blocks[block].fetch_and(~bit, std::memory_order::seq_cst);
                 bo.reset();
+                idle_polls = 0;
             }
 
             tls_worker = nullptr;
@@ -1473,8 +1520,8 @@ namespace nova {
         bool wake_one() noexcept {
             std::atomic_thread_fence(std::memory_order::seq_cst);
 
-            if(m_idle_block_count == 0) {
-                return false;
+            if(m_idle_block_count == 1) {
+                return wake_from_block(0);
             }
 
             auto block = m_wake_cursor.load(std::memory_order::relaxed);
@@ -1483,25 +1530,35 @@ namespace nova {
             }
 
             for(std::size_t i = 0; i != m_idle_block_count; ++i) {
-                auto bits = m_idle_blocks[block].load(std::memory_order::seq_cst);
-
-                while(bits != 0) {
-                    const auto position = std::countr_zero(bits);
-                    const auto mask = std::uint64_t{1} << position;
-
-                    if(m_idle_blocks[block].compare_exchange_weak(bits, bits & ~mask, std::memory_order::seq_cst, std::memory_order::relaxed)) {
-                        const auto index = static_cast<std::uint32_t>(block * std::size_t{64} + static_cast<std::size_t>(position));
-
-                        if(index < m_workers.size()) {
-                            m_wake_cursor.store(block + 1, std::memory_order::relaxed);
-                            m_workers[index]->parker.unpark();
-                            return true;
-                        }
-                    }
-                }
+                if(wake_from_block(block)) {
+                    m_wake_cursor.store(block + 1, std::memory_order::relaxed);
+                    return true;
+                 }
 
                 if(++block == m_idle_block_count) {
                     block = 0;
+                }
+            }
+            return false;
+        }
+
+        [[nodiscard]] bool wake_from_block(std::size_t block) noexcept {
+            auto& idle_bitmap = m_idle_blocks[block];
+            auto idle_bits = idle_bitmap.load(std::memory_order::seq_cst);
+
+            while(idle_bits != 0) {
+                const auto bit_index = static_cast<unsigned>(std::countr_zero(idle_bits));
+                const auto worker_bit = std::uint64_t{1} << bit_index;
+                
+                if(idle_bitmap.compare_exchange_weak(
+                        idle_bits, 
+                        idle_bits & ~worker_bit,
+                        std::memory_order::seq_cst, 
+                        std::memory_order::relaxed)
+                ) {
+                    const auto worker_index = block * std::size_t{64} + bit_index;
+                    m_workers[worker_index]->parker.unpark();
+                    return true;
                 }
             }
             return false;

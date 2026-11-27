@@ -23,6 +23,11 @@ namespace nova {
             :
             m_dispatch(dispatch)
         {}
+
+        void set_dispatch(dispatch_function dispatch) noexcept {
+            m_dispatch = dispatch;
+        }
+
         ~schedulable_work() = default;
     private:
         dispatch_function m_dispatch;

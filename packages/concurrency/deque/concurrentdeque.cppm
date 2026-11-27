@@ -271,7 +271,7 @@ namespace nova {
                             out[i] = m_buffer.read_at(top + i);
                         }
                         else {
-                            const auto item = m_buffer.read_at(top + 1);
+                            const auto item = m_buffer.read_at(top + i);
                             out[i] = item;
                         }
                     }
@@ -330,7 +330,11 @@ namespace nova {
         }
     private:
         [[nodiscard]] std::optional<T> pop_bottom() noexcept {
-            const auto bottom = m_bottom.load(std::memory_order::relaxed) - 1;
+            const auto current_bottom = m_bottom.load(std::memory_order_relaxed);
+            if(current_bottom == m_cached_top) {
+                return std::nullopt;
+            }
+            const auto bottom = current_bottom - 1;
             m_bottom.store(bottom, std::memory_order_relaxed);
 
             std::atomic_thread_fence(std::memory_order_seq_cst);
