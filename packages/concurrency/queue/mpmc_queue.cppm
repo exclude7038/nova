@@ -1,16 +1,19 @@
 module;
 
 #include <atomic>
+#include <bit>
+#include <bits/types/locale_t.h>
 #include <concepts>
 #include <cstddef>
-#include <memory>
-#include <optional>
 #include <cstdint>
-#include <sys/types.h>
+#include <fcntl.h>
+#include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <bit>
-#include "libassert/assert.hpp"
 
 export module mpmc_queue;
 
@@ -23,158 +26,134 @@ namespace nova::mpmc {
         backoff_spin, // spinning with exponential backoff to reduce contention.
     };
 
-    constexpr inline std::size_t cell_alignment = 128;
-
-    template<class T>
-    class alignas(cell_alignment) cell {
-        static constexpr bool nothrow_move_assignable = std::is_nothrow_move_assignable_v<T>;
-        static constexpr bool nothrow_copy_assignable = std::is_nothrow_copy_assignable_v<T>;
+    export template<class T, std::size_t Alignment = 0>
+    class alignas(Alignment == 0 ? std::max(alignof(T), alignof(std::atomic_bool)) : Alignment) cell {
+        static_assert(
+            Alignment == 0 || 
+            (std::has_single_bit(Alignment) && Alignment >= std::max(alignof(T), alignof(std::atomic_bool)))
+        );
     public:
-        template<class... Args>
-        static constexpr bool can_set_value = std::conjunction_v<
-            std::is_nothrow_constructible<T, Args...>,
-            std::disjunction<
-                std::bool_constant<nothrow_move_assignable>,
-                std::bool_constant<nothrow_copy_assignable>
-            >
-        >;
+        using value_type = T;
 
-        cell() = default;
+        cell() noexcept =default;
         cell(const cell&) = delete;
         cell& operator=(const cell&) = delete;
-        cell(cell&&) = delete;
-        cell& operator=(cell&&) = delete;
-        ~cell() = default;
+        
+        [[nodiscard]] bool ready(std::memory_order order) const noexcept {
+            return m_ready.load(order);
+        }
+
+        void publish(bool ready) noexcept {
+            m_ready.store(ready, std::memory_order_release);
+        }
 
         template<class... Args>
-        requires can_set_value<Args...>
-        void set_value(Args&&... args) noexcept {
-            T value(std::forward<Args>(args)...);
-
-            if constexpr (nothrow_move_assignable) {
-                m_data = std::move(value);
-            }
-            else {
-                m_data = value;
-            }
+        requires std::is_nothrow_constructible_v<T, Args&&...>
+        void construct(Args&&... args) noexcept {
+            std::construct_at(reinterpret_cast<T*>(m_storage), std::forward<Args>(args)...);
         }
 
-        [[nodiscard]] T get_value() noexcept requires(std::is_nothrow_move_constructible_v<T>) {
-            return std::move(m_data);
+        [[nodiscard]] T& value() noexcept {
+            return *std::launder(reinterpret_cast<T*>(m_storage));
         }
-
-        void get_value(T& out) noexcept requires (nothrow_move_assignable || nothrow_copy_assignable) {
-            if constexpr (nothrow_move_assignable) {
-                out = std::move(m_data);
-            }
-            else {
-                out = m_data;
-            }
+        void destroy() noexcept { 
+            std::destroy_at(std::addressof(value())); 
         }
-
-        [[nodiscard]] std::size_t load_sequence(const std::memory_order order) noexcept {
-            return m_sequence.load(order);
-        }
-
-        void store_sequence(const std::size_t value, const std::memory_order order) noexcept {
-            m_sequence.store(value, order);
-        }
-     private:
-        T m_data;
-        std::atomic<std::size_t> m_sequence{0};
-    };
-
-    struct ticket {
-        std::size_t index; // position within the ring buffer [0, m_capacity)
-        std::size_t cycle; // how many full passes of the ring buffer have been completed (monotonic counter of wraparounds)
-    };
-
-    class ticker_dispenser {
-    public:
-        explicit ticker_dispenser(std::size_t capacity) noexcept
-            :
-            m_mask(capacity -1),
-            m_shift(static_cast<std::size_t>(std::countr_zero(capacity)))
-        {}
-
-        [[nodiscard]] ticket next_producer() noexcept {
-            // Relaxed order here is fine: head is just a ticket counter.
-            // Ordering is enforced by the cell class
-            return compute_ticket(m_head.fetch_add(1, std::memory_order_relaxed));
-        }
-
-        [[nodiscard]] ticket next_consumer() noexcept {
-            // Relaxed order here is fine: head is just a ticket counter.
-            // Ordering is enforced by the cell class
-            return compute_ticket(m_tail.fetch_add(1, std::memory_order_relaxed));
-        }
-
-        [[nodiscard]] ticket compute_ticket(const std::size_t position) const noexcept {
-            return {
-                .index = position & m_mask,
-                .cycle = position >> m_shift
-            };
-        }
-
-        [[nodiscard]]std::atomic<std::size_t>& head() noexcept { return m_head; }
-        [[nodiscard]]std::atomic<std::size_t>& tail() noexcept { return m_tail; }
-
-        [[nodiscard]] std::size_t load_head() const noexcept { return m_head.load(std::memory_order_relaxed); }
-        [[nodiscard]] std::size_t load_tail() const noexcept { return m_tail.load(std::memory_order_relaxed); }
     private:
-        const std::size_t m_mask;
-        const std::size_t m_shift;
-
-        alignas(128) std::atomic_size_t m_head{0};
-        alignas(128) std::atomic_size_t m_tail{0};
+        std::atomic_bool m_ready{false};
+        alignas(T) std::byte m_storage[sizeof(T)];
     };
+
+    inline constinit std::atomic_size_t next_token{0};
+    struct thread_state {
+        std::size_t token = ~std::size_t{0};
+        std::size_t pop_hint = 0;
+        std::size_t push_hint = 0;
+    };
+    
+    inline constinit thread_local thread_state tls{};
+    
+    inline thread_state& thread_state() noexcept {
+        if(tls.token == ~std::size_t{0}) [[unlikely]] {
+            tls.token = next_token.fetch_add(1, std::memory_order_relaxed);
+            tls.pop_hint = tls.token & 7;
+            tls.push_hint = tls.token & 7;
+        }
+        return tls;
+    }
 
     /**
-    * @brief multi-producer, multi-consumer lock-free queue.
-    *
-    * This queue supports multiple producer threads (calling \c push / \c try_push / \c emplace / \c try_emplace)
-    * and multiple consumer threads (calling \c pop / \c try_pop).
-    * A thread may also freely switch between being a producer and consumer
-    * @tparam T         Item type.
-    * @tparam WaitMode  The WaitMode to use
-    * @tparam Allocator Allocator type for storage.
+     * This queue has been tuned and optimized for high performance task scheduling and is therefore not a strictly
+     * FIFO queue.
     */
-    export template<
-        class T,
-        wait_mode WaitMode = wait_mode::backoff_spin,
-        class Allocator = std::allocator<cell<T>>
-    >
-    class queue {
-        static_assert(std::atomic_size_t::is_always_lock_free);
+    export template<class T, wait_mode WaitMode = wait_mode::backoff_spin, class Allocator = std::allocator<cell<T>>>
+    class queue final {
+        using traits = std::allocator_traits<Allocator>;
+        using slot_type = typename traits::value_type;
+        static_assert(std::same_as<typename slot_type::value_type, T>);
+        static_assert(std::same_as<typename traits::pointer, slot_type*>);
+        static_assert(std::is_nothrow_default_constructible_v<slot_type>);
         static_assert(std::is_nothrow_destructible_v<T>);
+        static_assert(std::atomic_size_t::is_always_lock_free);
+        static_assert(std::atomic_bool::is_always_lock_free);
 
-        using allocator_traits = std::allocator_traits<Allocator>;
+        struct alignas(128) side {
+            std::atomic_size_t cursor{0};
+        };
 
-        static_assert(std::same_as<typename allocator_traits::value_type, cell<T>>);
-        static_assert(std::default_initializable<T>);
-        static_assert(std::atomic<std::size_t>::is_always_lock_free);
+        struct shard { 
+            side producer; 
+            side consumer; 
+        };
+
+        using shard_allocator = typename traits::template rebind_alloc<shard>;
+        using shard_traits = std::allocator_traits<shard_allocator>;
+        static_assert(std::same_as<typename shard_traits::pointer, shard*>);
+        
+        static constexpr bool assignable = std::is_nothrow_move_assignable_v<T> || std::is_nothrow_copy_assignable_v<T>;
+        
+        static constexpr std::size_t locked = 1;
+        static constexpr std::size_t unlocked_mask = ~locked;
+
+        struct claim {
+            explicit operator bool() const noexcept { 
+                return slot != nullptr; 
+            }
+            
+            void publish(bool ready) const noexcept {
+                slot->publish(ready);
+                owner->cursor.store(position + 2, std::memory_order_release);
+            }
+
+            slot_type* slot = nullptr;
+            side* owner = nullptr;
+            std::size_t position = 0;
+        };
     public:
-        /**
-        * @brief Construct a queue with a given logical capacity.
-        * @param capacity Maximum number of elements that can be stored concurrently. Must be a power of two
-        * @param allocator  Allocator instance for the underlying storage.
-        */
-        explicit queue(const std::size_t capacity, Allocator allocator = {})
+        explicit queue(std::size_t capacity, Allocator allocator = {})
             :
-            m_capacity(capacity),
-            m_allocator(std::move(allocator)),
-            m_ticket_dispenser(capacity)
+            m_capacity(validate_capacity(capacity)),
+            m_count(m_capacity >= 256 ? 8 : m_capacity >= 64 ? 4 : m_capacity >= 16 ? 2 : 1),
+            m_mask(m_count - 1),
+            m_ring_capacity(m_capacity / m_count),
+            m_ring_mask(m_ring_capacity - 1),
+            m_shift(static_cast<uint32_t>(std::countr_zero(m_ring_capacity))),
+            m_allocator(std::move(allocator))
         {
-            DEBUG_ASSERT(std::has_single_bit(m_capacity), "Capacity must be a non-zero power of two");
-            m_buffer = allocator_traits::allocate(m_allocator, m_capacity);
+            shard_allocator alloc{m_allocator};
+            m_shards = shard_traits::allocate(alloc, m_count);
+            std::uninitialized_default_construct_n(m_shards, m_count);
 
             try {
-                std::ranges::uninitialized_default_construct(m_buffer, m_buffer + m_capacity);
+                m_slots = traits::allocate(m_allocator, m_capacity);
             }
             catch(...) {
-                allocator_traits::deallocate(m_allocator, m_buffer, m_capacity);
+                std::destroy_n(m_shards, m_count);
+                shard_traits::deallocate(alloc, m_shards, m_count);
                 throw;
             }
+
+            std::uninitialized_default_construct_n(m_slots, m_capacity);
         }
 
         queue(const queue&) = delete;
@@ -183,289 +162,238 @@ namespace nova::mpmc {
         queue& operator=(queue&&) = delete;
 
         ~queue() noexcept {
-            std::ranges::destroy(m_buffer, m_buffer + m_capacity);
-            allocator_traits::deallocate(m_allocator, m_buffer, m_capacity);
-        }
-        
-         /**
-        * @brief Push an item into the queue.
-        * @param item The item to push into the queue.
-        * @note Blocks if the queue is full until space is available.
-        */
-        template<class U>
-        requires cell<T>::template can_set_value<U&&>
-        void push(U&& item) noexcept {
-            emplace(std::forward<U>(item));
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                for(std::size_t i = 0; i != m_count; ++i) {
+                    auto tail = m_shards[i].consumer.cursor.load(std::memory_order_relaxed);
+                    const auto head = m_shards[i].producer.cursor.load(std::memory_order_relaxed);
+
+                    for(; tail != head; tail += 2) {
+                        slot(i, tail).destroy();
+                    }
+                }
+            }
+
+            std::destroy_n(m_slots, m_capacity);
+            traits::deallocate(m_allocator, m_slots, m_capacity);
+            shard_allocator alloc{m_allocator};
+            std::destroy_n(m_shards, m_count);
+            shard_traits::deallocate(alloc, m_shards, m_count);
         }
 
-        /**
-        * @brief Tries to push an item into the queue without blocking.
-        * @param item The item to push into the queue.
-        * @return \c true if the item was enqueued, otherwise \c false.
-        */
-        template<class U>
-        requires cell<T>::template can_set_value<U&&>
+        template<class U> requires std::is_nothrow_constructible_v<T, U&&>
+        void push(U&& item) noexcept { 
+            emplace(std::forward<U>(item)); 
+        }
+        
+        template<class U> requires std::is_nothrow_constructible_v<T, U&&>
         [[nodiscard]] bool try_push(U&& item) noexcept {
             return try_emplace(std::forward<U>(item));
         }
 
-         /**
-        * @brief In-place construct and push the item into the queue.
-        * @tparam Args Constructor argument types for \c T.
-        * @param args  Arguments forwarded to \c T's constructor.
-        * @note Blocks if the queue is full until space is available.
-        */
-        template<class... Args>
-        requires cell<T>::template can_set_value<Args&&...>
+        template<class... Args> requires std::is_nothrow_constructible_v<T, Args&&...>
         void emplace(Args&&... args) noexcept {
-            const auto[index, cycle] = m_ticket_dispenser.next_producer();
-
-            auto& cell = m_buffer[index];
-            const auto sequence = cycle * 2;
-
-            // Wait until the cell is free to write too.
-            // wait_for_sequence uses std::memory_order_acquire under the hood, which prevents cell.set_value(...)
-            // from being hoisted/reordered before this load
-            wait_for_sequence(cell, sequence);
-
-            cell.set_value(std::forward<Args>(args)...);
-
-            // publish the value. std::memory_order_release prevents cell.set_value(...) from being reordered below this store
-            cell.store_sequence(sequence + 1, std::memory_order_release);
+            const auto claim = wait_claim<true>();
+            claim.slot->construct(std::forward<Args>(args)...);
+            claim.publish(true);
         }
 
-        /**
-         * @brief In-place construct and tries to push the item into the queue.
-         * @tparam Args Constructor argument types for \c T.
-         * @param args  Arguments forwarded to \c T's constructor.
-         * @return \c true if the item was enqueued, otherwise \c false.
-         */
-        template<class... Args>
-        requires cell<T>::template can_set_value<Args&&...>
+        template<class... Args> requires std::is_nothrow_constructible_v<T, Args&&...>
         [[nodiscard]] bool try_emplace(Args&&... args) noexcept {
-            // Relaxed order here is fine: head is just a ticket counter. Ordering is enforced by the cell class
-            auto& head = m_ticket_dispenser.head();
-            auto expected = head.load(std::memory_order_relaxed);
-
-            for(;;) {
-                const auto[index, cycle] = m_ticket_dispenser.compute_ticket(expected);
-                auto& cell = m_buffer[index];
-                const auto sequence = cycle * 2;
-
-                // std::memory_order_acquire prevents the write from being reordered above this load, and
-                // it establishes a happens-before relationship with any previous pops, so we know that the consumer is
-                // done reading at this index we will write too.
-                if(cell.load_sequence(std::memory_order_acquire) == sequence) [[likely]] {
-                    // Relaxed order here is fine: head is just a ticket counter. Ordering is enforced by the cell class
-                    if(head.compare_exchange_weak(expected, expected + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
-                        cell.set_value(std::forward<Args>(args)...);
-
-                        // std::memory_order_release prevents the write to be reordered below this store, and
-                        // it establishes a happens-before relationship with later pop's/try_pop's
-                        cell.store_sequence(sequence + 1, std::memory_order_release);
-                        return true;
-                    }
-                }
-                else {
-                    // Relaxed order here is fine: head is just a ticket counter. Ordering is enforced by the cell class
-                    const auto prev = std::exchange(expected, head.load(std::memory_order_relaxed));
-                    if(expected == prev) {
-                        return false;
-                    }
-                }
+            const auto claim = try_claim_any<true>();
+            if(claim) {
+                claim.slot->construct(std::forward<Args>(args)...);
+                claim.publish(true);
+                return true;
             }
+            return false;
         }
 
-        /**
-        * @brief Pop and return the next item from the queue.
-        * @return The next available item.
-        * @note Blocks until an item becomes available.
-        */
         [[nodiscard]] T pop() noexcept requires std::is_nothrow_move_constructible_v<T> {
-            const auto [index, cycle] = m_ticket_dispenser.next_consumer();
-            auto& cell = m_buffer[index];
-
-            const auto sequence = (cycle * 2) + 1;
-
-            // Wait until the slot has been filled.
-            // wait_for_sequence uses std::memory_order_acquire under the hood, which establishes
-            // a happens-before relationship with the producer's release (publish → consume)
-            wait_for_sequence(cell, sequence);
-
-            auto value = cell.get_value();
-
-            // mark the slot as free. std::memory_order_release prevents cell.get_value() from being reordered below this store.
-            cell.store_sequence(sequence + 1, std::memory_order_release);
-
-            return value;
+            const auto claim = wait_claim<false>();
+            T result(std::move(claim.slot->value()));
+            recycle(claim);
+            return result;
         }
 
-        /**
-        * @brief Pop and write the next item from the queue to the provided reference.
-        * @return @param out Reference to receive the next available item.
-        * @note Blocks until an item becomes available.
-        */
-        void pop(T& out) noexcept 
-        requires(std::is_nothrow_move_assignable_v<T> || std::is_nothrow_copy_assignable_v<T>) {
-            const auto [index, cycle] = m_ticket_dispenser.next_consumer();
-
-            auto& cell = m_buffer[index];
-
-            const auto sequence = (cycle * 2) + 1;
-
-            // Wait until the slot has been filled.
-            // wait_for_sequence uses std::memory_order_acquire under the hood, which establishes
-            // a happens-before relationship with the producer's release (publish → consume)
-            wait_for_sequence(cell, sequence);
-
-            cell.get_value(out);
-
-            // mark the slot as free. std::memory_order_release prevents cell.get_value() from being reordered below this store.
-            cell.store_sequence(sequence + 1, std::memory_order_release);
+        void pop(T& out) noexcept requires assignable {
+            const auto claim = wait_claim<false>();
+            assign_out(out, claim.slot->value());
+            recycle(claim);
         }
 
-        /**
-        * @brief Try to pop an item from the queue without blocking.
-        * @return The item if available, otherwise \c std::nullopt.
-        */
         [[nodiscard]] std::optional<T> try_pop() noexcept requires std::is_nothrow_move_constructible_v<T> {
-            // Relaxed order here is fine: tail is just a ticket counter.
-            // Ordering is enforced by the cell object
-            auto& tail = m_ticket_dispenser.tail();
-            auto expected = tail.load(std::memory_order_relaxed);
-
-            for(;;) {
-                const auto [index, cycle] = m_ticket_dispenser.compute_ticket(expected);
-
-                auto& cell = m_buffer[index];
-                const auto sequence = (cycle * 2) + 1;
-
-                // std::memory_order_acquire prevents the read from being reordered above this load, and
-                // it establishes a happens-before relationship with any previous push, so we know that the producer is
-                // done writing to this index.
-                if(cell.load_sequence(std::memory_order_acquire) == sequence) [[likely]] {
-                    // Relaxed order here is fine: head is just a ticket counter. Ordering is enforced by the cell class
-                    if(tail.compare_exchange_weak(expected, expected + 1, std::memory_order::relaxed, std::memory_order::relaxed)) {
-                        std::optional<T> value{std::in_place, cell.get_value()};
-
-                        // std::memory_order_release prevents the read to be reordered below this store, and
-                        // it establishes a happens-before relationship with later push/try_push
-                        cell.store_sequence(sequence + 1, std::memory_order::release);
-                        return value;
-                    }
-                }
-                else {
-                    // Relaxed order here is fine: head is just a ticket counter. Ordering is enforced by the cell class
-                    const auto prev = std::exchange(expected, tail.load(std::memory_order::relaxed));
-
-                    if(expected == prev) {
-                        return std::nullopt;
-                    }
-                }
+            const auto claim = try_claim_any<false>();
+            if(claim) {
+                std::optional<T> result(std::in_place, std::move(claim.slot->value()));
+                recycle(claim);
+                return result;
             }
+            return std::nullopt;
         }
-
-        /**
-        * @brief Try to pop an item from the queue without blocking.
-        * @param out Reference to receive the item if available
-        * @return true if an item was available and written into the output reference, otherwise false.
-        * @note the item reference is only written too if the function returns true.
-        */
-        [[nodiscard]] bool try_pop(T& out) noexcept
-        requires(std::is_nothrow_move_assignable_v<T> || std::is_nothrow_copy_assignable_v<T>) {
-            // Relaxed order here is fine: tail is just a ticket counter.
-            // Ordering is enforced by the cell object
-            auto& tail = m_ticket_dispenser.tail();
-            auto expected = tail.load(std::memory_order::relaxed);
-
-            for(;;) {
-                const auto [index, cycle] = m_ticket_dispenser.compute_ticket(expected);
-
-                auto& cell = m_buffer[index];
-
-                const auto sequence = (cycle * 2) + 1;
-
-                // std::memory_order_acquire prevents the read from being reordered above this load, and
-                // it establishes a happens-before relationship with any previous push, so we know that the producer is
-                // done writing to this index.
-                if(cell.load_sequence(std::memory_order::acquire) == sequence) [[likely]] {
-                    // Relaxed order here is fine: head is just a ticket counter. Ordering is enforced by the cell class
-                    if(tail.compare_exchange_weak(expected, expected + 1, std::memory_order::relaxed, std::memory_order::relaxed)) {
-                        cell.get_value(out);
-
-                        // std::memory_order_release prevents the read to be reordered below this store, and
-                        // it establishes a happens-before relationship with later push/try_push
-                        cell.store_sequence(sequence + 1, std::memory_order::release);
-                        return true;
-                    }
-                }
-                else {
-                    // Relaxed order here is fine: head is just a ticket counter. Ordering is enforced by the cell class
-                    const auto prev = std::exchange(expected, tail.load(std::memory_order::relaxed));
-                    if(expected == prev) {
-                        return false;
-                    }
-                }
+        [[nodiscard]] bool try_pop(T& out) noexcept requires assignable {
+            const auto claim = try_claim_any<false>();
+            if(claim) {
+                assign_out(out, claim.slot->value());
+                recycle(claim);
+                return true;
             }
+            return false;
         }
 
-         /**
-        * @brief Returns current size (approximate, due to concurrency).
-        *
-        * @return The number of elements logically in the deque
-        */
-        [[nodiscard]] std::size_t size() const noexcept {
-            const auto head = m_ticket_dispenser.load_head();
-            const auto tail = m_ticket_dispenser.load_tail();
-
-            if(head <= tail) {
-                return 0;
-            }
-
-            return std::min(head - tail, m_capacity);
-        }
-
-        /**
-        * @brief Checks if the queue is empty (approximate, due to concurrency).
-        * @return true if the queue appears empty, otherwise false.
-        */
-        [[nodiscard]] bool empty() const noexcept {
-            return size() == 0;
-        }
-
-        /**
-        * @brief Returns the current capacity of the queue.
-        *
-        * @return The capacity of the queue.
-        */
-        [[nodiscard]] std::size_t capacity() const noexcept { 
+        [[nodiscard]] std::size_t capacity() const noexcept {
             return m_capacity; 
         }
+
+        [[nodiscard]] std::size_t size() const noexcept {
+            std::size_t total = 0;
+        
+            for(std::size_t i = 0; i != m_count; ++i) {
+                const auto tail = m_shards[i].consumer.cursor.load(std::memory_order_relaxed) & unlocked_mask;
+                const auto head = m_shards[i].producer.cursor.load(std::memory_order_relaxed) & unlocked_mask;
+                const auto count = (head - tail) >> 1;
+                if(count <= m_ring_capacity) {
+                    total += count;
+                }
+            }
+            return total;
+        }
+        
+        [[nodiscard]] bool empty() const noexcept { 
+            return size() == 0; 
+        }
     private:
-        static void wait_for_sequence(cell<T>& cell, std::size_t expected) noexcept {
-            if(cell.load_sequence(std::memory_order_acquire) == expected) {
-                return;
+        static std::size_t validate_capacity(std::size_t capacity) {
+            if(!std::has_single_bit(capacity) || capacity > (std::numeric_limits<std::size_t>::max() >> 2)) {
+                throw std::invalid_argument("mpmc capacity must be a nonzero power of two");
+            }
+            return capacity;
+        }
+
+        [[nodiscard]] slot_type& slot(std::size_t index, std::size_t position) noexcept {
+            return m_slots[(index << m_shift) + ((position >> 1) & m_ring_mask)];
+        }
+
+        static void assign_out(T& out, T& value) noexcept requires assignable {
+            if constexpr(std::is_nothrow_move_assignable_v<T>) {
+                out = std::move(value);
+            }
+            else {
+                out = value;
+            }
+        }
+
+        static void recycle(claim c) noexcept {
+            c.slot->destroy();
+            c.publish(false);
+        }
+
+        template<bool Producer>
+        [[nodiscard]] claim try_claim(std::size_t index) noexcept {
+            auto& shard = m_shards[index];
+            auto& owner = Producer ? shard.producer : shard.consumer;
+            auto pos = owner.cursor.load(std::memory_order_relaxed);
+
+            if(pos & locked) {
+                return {};
+            }
+
+            auto& item = slot(index, pos);
+            if(item.ready(std::memory_order_relaxed) == Producer) {
+                return {};
+            }
+
+            if(!owner.cursor.compare_exchange_strong(
+                    pos,
+                    pos | locked, 
+                    std::memory_order_acquire, 
+                    std::memory_order_relaxed)
+            ) {
+                return {};
+            }
+
+            if(item.ready(std::memory_order::acquire) == Producer) {
+                owner.cursor.store(pos, std::memory_order_release);
+                return {};
+            }
+
+            return {
+                .slot = std::addressof(item),
+                .owner = std::addressof(owner),
+                .position = pos
+            };
+        }
+
+        template<bool Producer>
+        [[nodiscard]] claim try_claim_any() noexcept {
+            if(m_mask == 0) {
+                return try_claim<Producer>(0);
+            }
+
+            auto& state = thread_state();
+            const auto first_shard = (Producer ? state.push_hint : state.pop_hint) & m_mask;
+            const auto step = ((state.token >> 1) | 1) & m_mask;
+            auto shard_index = first_shard;
+
+            do {
+                auto claim = try_claim<Producer>(shard_index);
+                if(claim) {
+                    if constexpr(Producer) {
+                        const auto streak = (state.push_hint + 8) & 120;
+                        state.push_hint = streak | ((shard_index + (streak == 0) * step) & m_mask);
+                    }
+                    else {
+                        const auto streak = (state.pop_hint + 8) & 120;
+                        state.pop_hint = streak | ((shard_index + (streak == 0) * step) & m_mask);
+                    }
+                    return claim;
+                }
+                shard_index = (shard_index + step) & m_mask;
+            } while(shard_index != first_shard);
+
+            if constexpr (!Producer) {
+                state.pop_hint = (first_shard + step) & m_mask;
+            }
+            return {};
+        }
+
+        template<bool Producer>
+        [[nodiscard]] claim wait_claim() noexcept {
+            auto claim = try_claim_any<Producer>();
+            if(claim) {
+                return claim;
             }
 
             if constexpr (WaitMode == wait_mode::busy_wait) {
-                do {
+                for(;;) {
                     hint::spin_loop();
-                } while(cell.load_sequence(std::memory_order_acquire) != expected);
+                    claim = try_claim_any<Producer>();
+                    if(claim) {
+                        return claim;
+                    }
+                }
             }
             else {
-                backoff bo;
-
-                do {
+                backoff bo{};
+                for(;;) {
                     bo.spin();
-                } while(cell.load_sequence(std::memory_order_acquire) != expected);
+                    claim = try_claim_any<Producer>();
+                    if(claim) {
+                        return claim;
+                    }
+                }
             }
         }
+        
         const std::size_t m_capacity;
-
+        const std::size_t m_count; 
+        const std::size_t m_mask; 
+        const std::size_t m_ring_capacity;
+        const std::size_t m_ring_mask;
+        const uint32_t m_shift;
         [[no_unique_address]] Allocator m_allocator;
-
-        cell<T>* m_buffer = nullptr;
-        ticker_dispenser m_ticket_dispenser;
+        shard* m_shards{};
+        slot_type* m_slots{};
     };
 }
+
 
