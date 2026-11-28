@@ -9,6 +9,7 @@ target_sources(nova_di
     PUBLIC
     FILE_SET cxx_modules TYPE CXX_MODULES FILES 
     ioc/singleton.cppm
+    ioc/injector.cppm
 )
 
 target_compile_features(nova_di PUBLIC cxx_std_23)

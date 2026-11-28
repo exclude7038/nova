@@ -18,7 +18,6 @@ export module nova.render.renderer;
 
 import cpu_scheduler;
 import coro_task;
-import nova.di.singleton;
 import nova.platform.window;
 import nova.render.frame;
 import nova.render.graph.resource;
@@ -62,6 +61,7 @@ export namespace nova::render {
         }
 
         [[nodiscard]] static nova::result<renderer> create(
+            nova::cpu_scheduler<>& scheduler,
             const platform::presentation_handle presentation,
             const platform::extent2d extent,
             const renderer_desc& desc = {}
@@ -71,13 +71,14 @@ export namespace nova::render {
                 .recording_lane_count = desc.recording_lane_count
             };
 
-            auto rhi_renderer = rhi::renderer::create(presentation, extent, rhi_desc);
+            auto rhi_renderer = rhi::renderer::create(scheduler, presentation, extent, rhi_desc);
 
             if(!rhi_renderer) {
                 return nova::err(std::move(rhi_renderer.error()));
             }
 
             renderer result {
+                scheduler,
                 std::move(*rhi_renderer),
                 desc.swapchain,
                 desc.clear_color
@@ -131,10 +132,8 @@ export namespace nova::render {
         }
 
         [[nodiscard]] nova::coro::task<nova::result<frame_status>> render(frame submitted_frame) {
-            auto& scheduler = nova::ioc::ioc().resolve<nova::cpu_scheduler<>>();
-
             auto res = co_await m_rhi.render_frame(
-                scheduler,
+                m_scheduler,
                 [this, &submitted_frame](rhi::frame_recording_context& recording) {
                     return record_graph(recording, submitted_frame);
                 }
@@ -183,11 +182,13 @@ export namespace nova::render {
 
     private:
         renderer(
+            nova::cpu_scheduler<>& scheduler,
             rhi::renderer rhi_renderer, 
             const rhi::swapchain_desc swapchain_desc, 
             const graphics::color clear_color
         )
             :
+            m_scheduler(scheduler),
             m_rhi(std::move(rhi_renderer)),
             m_swapchain_desc(swapchain_desc),
             m_clear_color(clear_color)
@@ -409,6 +410,7 @@ export namespace nova::render {
             recording.core.CmdBarrier(recording.commands.native(), barrier);
         }
 
+        nova::cpu_scheduler<>& m_scheduler;
         rhi::renderer m_rhi;
         rhi::swapchain_desc m_swapchain_desc;
         nova::graphics::color m_clear_color;

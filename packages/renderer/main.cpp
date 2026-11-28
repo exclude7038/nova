@@ -7,14 +7,48 @@
 
 import cpu_scheduler;
 import core.crash_handler;
-import nova.di.singleton;
+import nova.di.injector;
 import nova.platform.window;
 import nova.render.control;
 import nova.render.renderer;
 import nova.render.frame;
 import nova.render.color;
 
+using scheduler_type = nova::cpu_scheduler<>;
+using window_type = nova::platform::window;
+using render_control_type = nova::render::render_control;
+
+[[nodiscard]] window_type create_window() {
+    return window_type { 
+        {
+            .title = "Nova",
+            .size = {
+                .width = 1600,
+                .height = 900
+            },
+            .resizable = true
+        }
+    };
+}
+
+[[nodiscard]] render_control_type create_render_control(window_type& window) noexcept {
+    return render_control_type {
+        window.framebuffer_size()
+    };
+}
+
+using application = nova::ioc::injector<
+    nova::ioc::from_factory<window_type, create_window>,
+    nova::ioc::from_factory<
+        render_control_type,
+        create_render_control,
+        window_type
+    >,
+    nova::ioc::use<scheduler_type>
+>;
+
 nova::coro::task<nova::result<nova::ok>> render_main(
+    nova::cpu_scheduler<>& scheduler,
     nova::render::render_control& control, 
     nova::platform::presentation_handle presentation
 ) {
@@ -23,7 +57,6 @@ nova::coro::task<nova::result<nova::ok>> render_main(
     auto fps_window_start = clock::now();
     std::uint64_t frame_count = 0;
 
-    auto& scheduler = nova::ioc::ioc().resolve<nova::cpu_scheduler<>>();
     auto extent = control.extent();
 
     while(extent.empty() && !control.stop_requested()) {
@@ -36,6 +69,7 @@ nova::coro::task<nova::result<nova::ok>> render_main(
     }
 
     auto renderer_res = nova::render::renderer::create(
+        scheduler,
         presentation,
         extent,
         {
@@ -151,61 +185,69 @@ nova::coro::task<nova::result<nova::ok>> render_main(
     co_return nova::ok{};
 }
 
-int main() {
-    try {
-        const auto crash_handler_result = nova::crash::install();
-        if(!crash_handler_result.has_value()) {
-            std::println(
-                stderr, 
-                "Failed to install crash handler: error={}, errno={}",
-                static_cast<int>(crash_handler_result.error().code),
-                crash_handler_result.error().system_error
-            );
-            return EXIT_FAILURE;
-        }
+int run_application() {
+    nova::logger::info("Starting Nova renderer");
 
-        nova::logger::init();
-        const nova::scope_exit logger_shutdown{ [] noexcept { nova::logger::shutdown(); }};
+    application app;
 
-        nova::logger::info("Starting Nova renderer");
+    auto& scheduler = app.get<scheduler_type>();
+    auto& window = app.get<window_type>();
+    auto& render_control = app.get<render_control_type>();
 
-        auto& scheduler = nova::ioc::ioc().register_service<nova::cpu_scheduler<>>();
-        const nova::scope_exit scheduler_shutdown { [&scheduler] noexcept { scheduler.shutdown(); } };
+    nova::logger::info("Scheduler initialized with {} workers", scheduler.worker_count());
+    nova::logger::info("Platform window initialized");
 
-        nova::logger::info("Scheduler initialized with {} workers", scheduler.worker_count());
+    auto render_future = scheduler.submit(render_main(scheduler, render_control, window.presentation()));
 
-        nova::platform::window window{
-            {
-                .title = "Nova",
-                .size = {.width = 1600, .height = 900},
-                .resizable = true
+    const nova::scope_exit render_shutdown{
+        [&]() noexcept {
+            render_control.request_stop();
+
+            if(render_future.valid()) {
+                render_future.wait();
             }
-        };
 
-        nova::logger::info("Platform window initialized");
-
-        auto render_control = nova::render::render_control(window.framebuffer_size());
-        auto render_fut = scheduler.submit(render_main(render_control, window.presentation()));
-
-        while(!window.should_close()) {
-            window.wait_events();
-            render_control.set_extent(window.framebuffer_size());
+            scheduler.shutdown();
         }
+    };
 
-        render_control.request_stop();
-        auto render_res = render_fut.get();
-
-        if(!render_res) {
-            nova::logger::fatal("Render thread failed: {}", render_res.error());
-
-            return EXIT_FAILURE;
-        }
-
-        nova::logger::info("Shutting down Nova renderer");
-        return EXIT_SUCCESS;
+    while(!window.should_close()) {
+        window.wait_events();
+        render_control.set_extent(window.framebuffer_size());
     }
-    catch(const std::exception& e) {
-        nova::logger::fatal("Fatal renderer error: {}", e.what());
+
+    render_control.request_stop();
+
+    auto render_result = render_future.get();
+
+    if(!render_result) {
+        nova::logger::fatal("Render thread failed: {}", render_result.error());
+        return EXIT_FAILURE;
+    }
+
+    nova::logger::info("Shutting down Nova renderer");
+    return EXIT_SUCCESS;
+}
+
+int main() {
+    const auto crash_handler_result = nova::crash::install();
+
+    if(!crash_handler_result.has_value()) {
+        std::println(stderr, "Failed to install crash handler: error={}, errno={}",
+            static_cast<int>(crash_handler_result.error().code),
+            crash_handler_result.error().system_error
+        );
+        return EXIT_FAILURE;
+    }
+
+    nova::logger::init();
+    const nova::scope_exit logger_shutdown{ []() noexcept { nova::logger::shutdown(); } };
+
+    try {
+        return run_application();
+    }
+    catch(const std::exception& exception) {
+        nova::logger::fatal("Fatal renderer error: {}", exception.what());
         return EXIT_FAILURE;
     }
     catch(...) {

@@ -32,7 +32,6 @@ import nova.render.rhi.frame_context;
 import nova.render.rhi.queue;
 import nova.render.rhi.swapchain;
 import nova.render.rhi.gpu_waiter;
-import nova.di.singleton;
 
 export namespace nova::render::rhi {
     enum class frame_status : std::uint8_t {
@@ -97,12 +96,11 @@ export namespace nova::render::rhi {
         }
 
         [[nodiscard]] static nova::result<renderer> create(
+            const nova::cpu_scheduler<>& scheduler,
             const platform::presentation_handle presentation,
             const platform::extent2d extent,
             const renderer_desc& desc = {}
         ) {
-            auto& scheduler = nova::ioc::ioc().resolve<nova::cpu_scheduler<>>();
-
             if(extent.empty()) [[unlikely]] {
                 return nova::err(std::string{"Cannot create renderer with zero extent"});
             }
